@@ -1,0 +1,6 @@
+/dns-server
+/dns-server.exe
+/dnsctl
+/dnsctl.exe
+*.test
+coverage.out
