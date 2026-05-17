@@ -5,11 +5,14 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"mime"
 	"net/http"
 	"time"
 
 	"tatlin.backup/internal/dns"
 )
+
+const DefaultMaxBodyBytes int64 = 1 << 20
 
 type DNSManager interface {
 	List() ([]string, error)
@@ -18,8 +21,9 @@ type DNSManager interface {
 }
 
 type Server struct {
-	manager DNSManager
-	logger  *slog.Logger
+	manager      DNSManager
+	logger       *slog.Logger
+	maxBodyBytes int64
 }
 
 type dnsRequest struct {
@@ -35,7 +39,17 @@ func NewServer(manager DNSManager, logger *slog.Logger) *Server {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &Server{manager: manager, logger: logger}
+	return &Server{
+		manager:      manager,
+		logger:       logger,
+		maxBodyBytes: DefaultMaxBodyBytes,
+	}
+}
+
+func (s *Server) SetMaxBodyBytes(limit int64) {
+	if limit > 0 {
+		s.maxBodyBytes = limit
+	}
 }
 
 func (s *Server) Routes() http.Handler {
@@ -63,7 +77,10 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleAdd(w http.ResponseWriter, r *http.Request) {
 	var req dnsRequest
-	if !decodeJSON(w, r, &req) {
+	if !s.decodeJSON(w, r, &req) {
+		return
+	}
+	if !validateDNSRequest(w, req) {
 		return
 	}
 
@@ -77,7 +94,10 @@ func (s *Server) handleAdd(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request) {
 	var req dnsRequest
-	if !decodeJSON(w, r, &req) {
+	if !s.decodeJSON(w, r, &req) {
+		return
+	}
+	if !validateDNSRequest(w, req) {
 		return
 	}
 
@@ -103,19 +123,48 @@ func (s *Server) writeManagerError(w http.ResponseWriter, err error) {
 	}
 }
 
-func decodeJSON(w http.ResponseWriter, r *http.Request, v any) bool {
+func (s *Server) decodeJSON(w http.ResponseWriter, r *http.Request, v any) bool {
 	defer r.Body.Close()
 
+	contentType := r.Header.Get("Content-Type")
+	if contentType != "" {
+		mediaType, _, err := mime.ParseMediaType(contentType)
+		if err != nil || mediaType != "application/json" {
+			writeError(w, http.StatusUnsupportedMediaType, "content type must be application/json")
+			return false
+		}
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, s.maxBodyBytes)
 	decoder := json.NewDecoder(r.Body)
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(v); err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			writeError(w, http.StatusRequestEntityTooLarge, "json request body is too large")
+			return false
+		}
 		writeError(w, http.StatusBadRequest, "invalid json request body")
 		return false
 	}
 
 	var extra any
 	if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			writeError(w, http.StatusRequestEntityTooLarge, "json request body is too large")
+			return false
+		}
 		writeError(w, http.StatusBadRequest, "invalid json request body")
+		return false
+	}
+
+	return true
+}
+
+func validateDNSRequest(w http.ResponseWriter, req dnsRequest) bool {
+	if req.Address == "" {
+		writeError(w, http.StatusBadRequest, "invalid dns server address")
 		return false
 	}
 	return true

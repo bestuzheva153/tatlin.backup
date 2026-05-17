@@ -4,13 +4,17 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"net/netip"
 	"os"
 	"strings"
 	"sync"
 )
 
-const NameserverPrefix = "nameserver"
+const (
+	NameserverPrefix  = "nameserver"
+	DefaultShardCount = 32
+)
 
 var (
 	ErrInvalidAddress = errors.New("invalid dns server address")
@@ -19,17 +23,28 @@ var (
 )
 
 type Manager struct {
-	path string
-	mu   sync.Mutex
+	path   string
+	fileMu sync.RWMutex
+	shards []sync.Mutex
 }
 
 func NewManager(path string) *Manager {
-	return &Manager{path: path}
+	return NewManagerWithShards(path, DefaultShardCount)
+}
+
+func NewManagerWithShards(path string, shardCount int) *Manager {
+	if shardCount < 1 {
+		shardCount = DefaultShardCount
+	}
+	return &Manager{
+		path:   path,
+		shards: make([]sync.Mutex, shardCount),
+	}
 }
 
 func (m *Manager) List() ([]string, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.fileMu.RLock()
+	defer m.fileMu.RUnlock()
 
 	lines, err := m.readLines()
 	if err != nil {
@@ -59,8 +74,11 @@ func (m *Manager) Add(address string) error {
 		return err
 	}
 
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	unlockAddress := m.lockAddress(address)
+	defer unlockAddress()
+
+	m.fileMu.Lock()
+	defer m.fileMu.Unlock()
 
 	lines, err := m.readLines()
 	if err != nil {
@@ -84,8 +102,11 @@ func (m *Manager) Delete(address string) error {
 		return err
 	}
 
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	unlockAddress := m.lockAddress(address)
+	defer unlockAddress()
+
+	m.fileMu.Lock()
+	defer m.fileMu.Unlock()
 
 	lines, err := m.readLines()
 	if err != nil {
@@ -135,6 +156,18 @@ func parseNameserver(line string) (string, bool) {
 	}
 
 	return address, true
+}
+
+func (m *Manager) lockAddress(address string) func() {
+	shard := &m.shards[m.shardIndex(address)]
+	shard.Lock()
+	return shard.Unlock
+}
+
+func (m *Manager) shardIndex(address string) uint32 {
+	hasher := fnv.New32a()
+	_, _ = hasher.Write([]byte(address))
+	return hasher.Sum32() % uint32(len(m.shards))
 }
 
 func (m *Manager) readLines() ([]string, error) {

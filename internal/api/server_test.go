@@ -66,6 +66,45 @@ func TestHandleAddRejectsInvalidJSON(t *testing.T) {
 	}
 }
 
+func TestHandleAddRejectsOversizedJSON(t *testing.T) {
+	server := NewServer(&fakeManager{}, slog.Default())
+	server.SetMaxBodyBytes(16)
+	handler := server.Routes()
+	request := httptest.NewRequest(http.MethodPost, "/dns", bytes.NewBufferString(`{"address":"8.8.8.8"}`))
+	response := httptest.NewRecorder()
+
+	handler.ServeHTTP(response, request)
+
+	if response.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("status mismatch: got %d, want %d", response.Code, http.StatusRequestEntityTooLarge)
+	}
+}
+
+func TestHandleAddRejectsUnknownFields(t *testing.T) {
+	handler := NewServer(&fakeManager{}, slog.Default()).Routes()
+	request := httptest.NewRequest(http.MethodPost, "/dns", bytes.NewBufferString(`{"address":"8.8.8.8","extra":true}`))
+	response := httptest.NewRecorder()
+
+	handler.ServeHTTP(response, request)
+
+	if response.Code != http.StatusBadRequest {
+		t.Fatalf("status mismatch: got %d, want %d", response.Code, http.StatusBadRequest)
+	}
+}
+
+func TestHandleAddRejectsWrongContentType(t *testing.T) {
+	handler := NewServer(&fakeManager{}, slog.Default()).Routes()
+	request := httptest.NewRequest(http.MethodPost, "/dns", bytes.NewBufferString(`{"address":"8.8.8.8"}`))
+	request.Header.Set("Content-Type", "text/plain")
+	response := httptest.NewRecorder()
+
+	handler.ServeHTTP(response, request)
+
+	if response.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("status mismatch: got %d, want %d", response.Code, http.StatusUnsupportedMediaType)
+	}
+}
+
 func TestHandleAddMapsManagerErrors(t *testing.T) {
 	tests := []struct {
 		name   string
