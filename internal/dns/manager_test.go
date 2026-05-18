@@ -64,6 +64,28 @@ func TestManagerPreservesNonNameserverLines(t *testing.T) {
 	}
 }
 
+func TestManagerAddAppendsAfterFileWithoutTrailingNewline(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "resolv.conf")
+	initial := "search example.local"
+	if err := os.WriteFile(path, []byte(initial), 0o644); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+
+	manager := NewManager(path)
+	if err := manager.Add("8.8.8.8"); err != nil {
+		t.Fatalf("add dns: %v", err)
+	}
+
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read fixture: %v", err)
+	}
+	want := "search example.local\nnameserver 8.8.8.8\n"
+	if string(content) != want {
+		t.Fatalf("file content mismatch: got %q, want %q", string(content), want)
+	}
+}
+
 func TestManagerRejectsInvalidAddress(t *testing.T) {
 	manager := NewManager(filepath.Join(t.TempDir(), "resolv.conf"))
 

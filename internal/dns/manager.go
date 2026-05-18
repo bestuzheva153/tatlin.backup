@@ -5,8 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"io"
 	"net/netip"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 )
@@ -92,8 +95,7 @@ func (m *Manager) Add(address string) error {
 		}
 	}
 
-	lines = append(lines, fmt.Sprintf("%s %s", NameserverPrefix, address))
-	return m.writeLines(lines)
+	return m.appendLine(fmt.Sprintf("%s %s", NameserverPrefix, address))
 }
 
 func (m *Manager) Delete(address string) error {
@@ -127,7 +129,7 @@ func (m *Manager) Delete(address string) error {
 		return ErrNotFound
 	}
 
-	return m.writeLines(next)
+	return m.replaceLines(next)
 }
 
 func normalizeAddress(address string) (string, error) {
@@ -192,14 +194,146 @@ func (m *Manager) readLines() ([]string, error) {
 	return lines, nil
 }
 
-func (m *Manager) writeLines(lines []string) error {
+func (m *Manager) appendLine(line string) error {
+	needsNewline, err := m.needsNewlineBeforeAppend()
+	if err != nil {
+		return err
+	}
+
+	file, err := os.OpenFile(m.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return fmt.Errorf("open resolv.conf for append: %w", err)
+	}
+
+	content := line + "\n"
+	if needsNewline {
+		content = "\n" + content
+	}
+
+	if n, err := io.WriteString(file, content); err != nil {
+		_ = file.Close()
+		return fmt.Errorf("append resolv.conf: %w", err)
+	} else if n != len(content) {
+		_ = file.Close()
+		return fmt.Errorf("append resolv.conf: %w", io.ErrShortWrite)
+	}
+	if err := file.Sync(); err != nil {
+		_ = file.Close()
+		return fmt.Errorf("sync resolv.conf: %w", err)
+	}
+	if err := file.Close(); err != nil {
+		return fmt.Errorf("close resolv.conf: %w", err)
+	}
+	return syncDir(filepath.Dir(m.path))
+}
+
+func (m *Manager) needsNewlineBeforeAppend() (bool, error) {
+	file, err := os.Open(m.path)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("open resolv.conf: %w", err)
+	}
+	defer file.Close()
+
+	info, err := file.Stat()
+	if err != nil {
+		return false, fmt.Errorf("stat resolv.conf: %w", err)
+	}
+	if info.Size() == 0 {
+		return false, nil
+	}
+
+	if _, err := file.Seek(-1, io.SeekEnd); err != nil {
+		return false, fmt.Errorf("seek resolv.conf: %w", err)
+	}
+
+	var last [1]byte
+	if _, err := file.Read(last[:]); err != nil {
+		return false, fmt.Errorf("read resolv.conf tail: %w", err)
+	}
+	return last[0] != '\n', nil
+}
+
+func (m *Manager) replaceLines(lines []string) error {
 	content := strings.Join(lines, "\n")
 	if len(lines) > 0 {
 		content += "\n"
 	}
 
-	if err := os.WriteFile(m.path, []byte(content), 0o644); err != nil {
+	if err := writeFileAtomic(m.path, []byte(content), 0o644); err != nil {
 		return fmt.Errorf("write resolv.conf: %w", err)
 	}
 	return nil
+}
+
+func writeFileAtomic(path string, content []byte, perm os.FileMode) error {
+	if target, err := filepath.EvalSymlinks(path); err == nil {
+		path = target
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("resolve target: %w", err)
+	}
+
+	dir := filepath.Dir(path)
+	base := filepath.Base(path)
+
+	if info, err := os.Stat(path); err == nil {
+		perm = info.Mode().Perm()
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("stat target: %w", err)
+	}
+
+	file, err := os.CreateTemp(dir, "."+base+".tmp-")
+	if err != nil {
+		return fmt.Errorf("create temp file: %w", err)
+	}
+	tmpPath := file.Name()
+	removeTemp := true
+	defer func() {
+		if removeTemp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if err := file.Chmod(perm); err != nil {
+		_ = file.Close()
+		return fmt.Errorf("chmod temp file: %w", err)
+	}
+	if n, err := file.Write(content); err != nil {
+		_ = file.Close()
+		return fmt.Errorf("write temp file: %w", err)
+	} else if n != len(content) {
+		_ = file.Close()
+		return fmt.Errorf("write temp file: %w", io.ErrShortWrite)
+	}
+	if err := file.Sync(); err != nil {
+		_ = file.Close()
+		return fmt.Errorf("sync temp file: %w", err)
+	}
+	if err := file.Close(); err != nil {
+		return fmt.Errorf("close temp file: %w", err)
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return fmt.Errorf("rename temp file: %w", err)
+	}
+	removeTemp = false
+
+	if err := syncDir(dir); err != nil {
+		return fmt.Errorf("sync parent dir: %w", err)
+	}
+	return nil
+}
+
+func syncDir(path string) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+
+	dir, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return dir.Sync()
 }
